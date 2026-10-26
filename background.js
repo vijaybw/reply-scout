@@ -182,7 +182,7 @@ function buildVoiceAndTellsSection(s) {
 // just as likely to invent a detail about the user's team — same parity gap,
 // different rule.
 function buildFactInventionRule() {
-  return "Never invent facts, numbers, outcomes, or specifics about the user's own team, process, or organization (e.g. \"our internal review process\", \"we cut this by 40%\", \"our on-call overhead\", \"our event-driven services\", \"the manual tuning loop that currently dominates our pipeline\") — you have no knowledge of these, even if the voice samples show the user confidently discussing their own real work elsewhere. That confident tone is something to imitate; the specific claims inside it are not — the samples show you HOW the user sounds when they know something firsthand, not WHAT is currently true about their operations. This applies just as much to the SUBJECT of the post: never invent specific numbers, dates, dollar figures, percentages, mechanisms, or outcomes about the topic being discussed (a trial result, a cost figure, a technical process) unless that specific number or detail already appears in the post you're replying to. A confident, specific-sounding reply built on a fabricated statistic is worse than a vaguer, honest one. If you don't have a real specific to reference, engage with the post's own stated content and general expertise instead of manufacturing an equivalent-sounding detail to fill the gap.";
+  return "Never invent facts, numbers, outcomes, or specifics about the user's own team, process, or organization (e.g. \"our internal review process\", \"we cut this by 40%\", \"our on-call overhead\", \"our event-driven services\", \"the manual tuning loop that currently dominates our pipeline\") — you have no knowledge of these, even if the voice samples show the user confidently discussing their own real work elsewhere. That confident tone is something to imitate; the specific claims inside it are not — the samples show you HOW the user sounds when they know something firsthand, not WHAT is currently true about their operations. This applies just as much to the SUBJECT of the post: never invent specific numbers, dates, dollar figures, percentages, mechanisms, or outcomes about the topic being discussed (a trial result, a cost figure, a technical process) unless that specific number or detail already appears in the post you're replying to. The same goes for personal anecdotes: never write \"I've seen this,\" \"had a similar bug,\" or \"we hit the same thing\" -- you cannot know what the user has actually been through. A confident, specific-sounding reply built on a fabricated statistic or a made-up experience is worse than a vaguer, honest one. If you don't have a real specific to reference, engage with the post's own stated content and general expertise instead of manufacturing an equivalent-sounding detail to fill the gap.";
 }
 
 function buildSystemPrompt(s, hasImages, hasAnnotations) {
@@ -624,20 +624,7 @@ async function scorePosts(posts) {
   // and occasionally returning empty content otherwise. "low" effort keeps
   // it from over-thinking a style-constrained scoring/drafting task.
   const text = await callModel(s, systemPrompt, userContent, { maxTokens: 3500, reasoningEffort: "low" });
-  const results = parseResults(text);
-
-  // Same fabrication backstop the digest path uses, applied per-post here:
-  // a reply citing a specific figure that isn't anywhere in the post it's
-  // replying to is very likely invented, so drop just that reply rather
-  // than the whole batch's score/reason (which are still useful even
-  // without a draft).
-  const postTextById = Object.fromEntries(posts.map((p) => [p.id, p.text]));
-  for (const r of results) {
-    if (r.reply && draftInventsExternalStats(r.reply, postTextById[r.id])) {
-      r.reply = null;
-    }
-  }
-  return results;
+  return dropFabricatedReplies(parseResults(text), posts);
 }
 
 // ---------- digest ----------
@@ -821,9 +808,35 @@ function draftLeaksSpecificPost(draft, candidates) {
 // phrasings turn up in practice -- there's no way to enumerate this space
 // in advance.
 const OWN_WORK_CLAIM = /\b(in my own work|on my own team|our\s+(?:[\w-]+\s+){0,2}(?:teams?|process|pipelines?|systems?|products?|services?|review|deploy\w*|infrastructure|codebase|stack|roadmap|budget|decisions?|planning|projects?|workflow|org|organization|company|initiatives?|priorities|strategy|models?|experiments?|benchmarks?|data(?:set)?s?)|we(?:'ve| have) (?:used|built|found|seen|shipped|deployed|cut|reduced|measured))\b/i;
+// The other half of the same rule: personal anecdotes ("Had a similar one
+// where...", "I've seen this", "we hit the same thing last quarter"). Not
+// about the team/product at all, so the nouns above never match it -- found
+// on a per-post reply to a race-condition bug that invented a whole prior
+// incident. The sentence-initial "Had a similar..." form is anchored because
+// unanchored it would also flag legitimate third-person remarks about the
+// post's own subject ("their earlier model had a similar failure mode").
+const PERSONAL_ANECDOTE = /\b(?:I|we)(?:'ve| have)? (?:also |just |recently )?(?:had|hit|seen|run into|ran into|dealt with|faced|debugged|chased|fixed|lost|spent)\b|(?:^|[.!?]\s+)(?:had|hit) (?:a|the|this|that) (?:similar|same|exact same)\b|\b(?:same|similar) (?:thing|issue|bug|problem) (?:here|bit us|happened to us)\b/i;
 function draftInventsOwnWork(draft) {
   if (!draft) return false;
-  return OWN_WORK_CLAIM.test(draft.text || "") || OWN_WORK_CLAIM.test(draft.why || "");
+  const claims = (t) => OWN_WORK_CLAIM.test(t) || PERSONAL_ANECDOTE.test(t);
+  return claims(draft.text || "") || claims(draft.why || "");
+}
+
+// Per-post counterpart of the digest's retry-or-drop handling: any reply that
+// invents a personal anecdote, team/process detail, or a statistic that isn't
+// in the post it answers is dropped, leaving the score and reason (still
+// useful on their own) intact. A retry would cost a second model call per
+// flagged post, which isn't worth it on a slow local model or a metered
+// subscription.
+function dropFabricatedReplies(results, posts) {
+  const textById = Object.fromEntries(posts.map((p) => [p.id, p.text]));
+  for (const r of results) {
+    if (!r.reply) continue;
+    if (draftInventsExternalStats(r.reply, textById[r.id]) || draftInventsOwnWork({ text: r.reply })) {
+      r.reply = null;
+    }
+  }
+  return results;
 }
 
 // Backstop for the "never invent third-party specifics" half of
@@ -1022,6 +1035,7 @@ if (typeof module !== "undefined" && module.exports) {
     draftInventsOwnWork,
     draftInventsExternalStats,
     extractNumericClaims,
+    dropFabricatedReplies,
     isSettingsError,
     looksLikeGarbageOcr,
     extractOcrText,

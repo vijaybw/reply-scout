@@ -29,6 +29,7 @@ const {
   draftInventsOwnWork,
   draftInventsExternalStats,
   extractNumericClaims,
+  dropFabricatedReplies,
   isSettingsError,
   looksLikeGarbageOcr,
   buildSystemPrompt,
@@ -372,6 +373,59 @@ test("draftInventsExternalStats: false when reply or source is missing", () => {
 
 test("extractNumericClaims: normalizes matching figures regardless of spacing/case", () => {
   assert.deepEqual(extractNumericClaims("$10k in 2022, then 14 Months later"), ["$10k", "2022", "14months"]);
+});
+
+test("draftInventsOwnWork: true for invented personal anecdotes (real observed per-post reply)", () => {
+  // Regression: a per-post reply to a race-condition post invented a prior
+  // incident. No team/process noun in it, so the original regex missed it.
+  const observed =
+    "Had a similar one where the timeout fired a second request before the first's response landed, " +
+    "so the handler saw two writes and only one succeeded silently. Test for the double-fire was the right fix.";
+  assert.equal(draftInventsOwnWork({ text: observed }), true);
+  assert.equal(draftInventsOwnWork({ text: "I've seen this pattern at scale and it never gets easier." }), true);
+  assert.equal(draftInventsOwnWork({ text: "we hit the same thing last quarter" }), true);
+  assert.equal(draftInventsOwnWork({ text: "Same issue here, it bit us right after the migration." }), true);
+  assert.equal(draftInventsOwnWork({ text: "i spent a week on exactly this once" }), true);
+});
+
+test("draftInventsOwnWork: false for hedged opinions and third-person remarks about the post's subject", () => {
+  assert.equal(draftInventsOwnWork({ text: "I suspect the bottleneck is org structure, not tooling." }), false);
+  assert.equal(draftInventsOwnWork({ text: "I wonder if the retry is double-firing under load." }), false);
+  assert.equal(draftInventsOwnWork({ text: "Their earlier model had a similar failure mode, so the fix probably carries over." }), false);
+  assert.equal(draftInventsOwnWork({ text: "RNG state in the data loader is an easy one to miss after a restore." }), false);
+});
+
+test("dropFabricatedReplies: nulls anecdotes, own-work claims and unsourced stats; keeps clean replies and scores", () => {
+  const posts = [
+    { id: "a", text: "Spent two days chasing a race condition under load." },
+    { id: "b", text: "Our p95 went from 400ms to 120ms after pooling." },
+    { id: "c", text: "Linear-time attention matters for scaling." },
+    { id: "d", text: "Cancer vaccines are now therapeutic." },
+    { id: "e", text: "Shipped the new onboarding flow." },
+  ];
+  const results = [
+    { id: "a", score: 7.5, reason: "r", reply: "Had a similar one where the timeout double-fired. Test was the right fix." },
+    { id: "b", score: 6.5, reason: "r", reply: "400ms to 120ms is a big drop. Did tail latency improve too?" },
+    { id: "c", score: 6, reason: "r", reply: "It's easy to miss until you hit the wall yourself." },
+    { id: "d", score: 8, reason: "r", reply: "Median PFS jumped from 6 months to 14 months in early trials." },
+    { id: "e", score: 6, reason: "r", reply: "This is exactly what our internal review process needed." },
+    { id: "z", score: 2, reason: "r", reply: null },
+  ];
+  const out = dropFabricatedReplies(results, posts);
+  const byId = Object.fromEntries(out.map((r) => [r.id, r]));
+  assert.equal(byId.a.reply, null);
+  assert.equal(byId.a.score, 7.5, "score and reason survive a dropped reply");
+  assert.equal(byId.b.reply, "400ms to 120ms is a big drop. Did tail latency improve too?", "numbers copied from the post are fine");
+  assert.ok(byId.c.reply);
+  assert.equal(byId.d.reply, null);
+  assert.equal(byId.e.reply, null);
+  assert.equal(byId.z.reply, null);
+});
+
+test("buildSystemPrompt: the fact-invention rule also forbids made-up personal anecdotes", () => {
+  const prompt = buildSystemPrompt({ thesis: "t", rubric: "r", voice: "", minScore: 6 }, false, false);
+  assert.match(prompt, /personal anecdotes/i);
+  assert.match(prompt, /had a similar bug/i);
 });
 
 test("looksLikeGarbageOcr: true for coordinate-only grounding output", () => {
