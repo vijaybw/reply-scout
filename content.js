@@ -230,19 +230,22 @@
   // `kind` lets background.js skip video poster frames when deciding what's
   // worth an OCR/vision call — a paused mid-video frame is a weaker, often
   // misleading signal compared to a deliberately posted photo.
-  function extractImages(article) {
+  function extractImages(article, owner) {
     const images = [];
-    const photoEls = article.querySelectorAll('[data-testid="tweetPhoto"] img');
+    // The tweetPhoto testid is gone from current X markup; attached photos are
+    // still served from pbs.twimg.com/media/ (avatars, emoji and link-card
+    // thumbnails live under other paths), so the URL is the stable anchor.
+    const photoEls = article.querySelectorAll('[data-testid="tweetPhoto"] img, img[src*="pbs.twimg.com/media/"]');
     for (const img of photoEls) {
       if (images.length >= IMAGE_CAP) break;
       // Quote-tweets render as a nested <article>; closest("article") walks
-      // up to that nested one instead of ours, so we can tell them apart.
-      if (img.closest("article") !== article) continue;
+      // up to that nested one instead of the post's own, so we can tell them apart.
+      if (img.closest("article") !== owner) continue;
       if (img.src) images.push({ url: img.src, alt: cleanAlt(img.alt), kind: "photo" });
     }
     if (images.length < IMAGE_CAP) {
-      const video = article.querySelector('[data-testid="videoPlayer"] video[poster]');
-      if (video && video.poster && video.closest("article") === article) {
+      const video = article.querySelector("video[poster]");
+      if (video && video.poster && video.closest("article") === owner) {
         images.push({ url: video.poster, alt: "", kind: "video" });
       }
     }
@@ -255,6 +258,9 @@
   // than a specific testid, since this hasn't been confirmed against live
   // markup — best-effort, not guaranteed to hit every case.
   function extractReplyContext(article) {
+    const byId = article.querySelector('[id$="-reply"]');
+    const idText = byId ? (byId.textContent || "").trim() : "";
+    if (idText.length > 0 && idText.length < 200 && /^replying to\b/i.test(idText)) return idText;
     const candidates = article.querySelectorAll("div, span, a");
     for (const el of candidates) {
       const t = (el.textContent || "").trim();
@@ -263,47 +269,112 @@
     return "";
   }
 
+  // X removed every data-testid from its tweet markup, so a post is now found
+  // by role="article", and its parts by the stable id suffixes React gives
+  // them (<prefix>-text, -author, -time, -reply, -counts) plus aria-labels and
+  // hrefs. The old testid selectors stay first in each chain in case X serves
+  // either markup (staged rollouts / A-B).
+  function findTweetArticles() {
+    // Outermost match only, so a quoted tweet isn't scanned as a post of its own.
+    const sel = 'article[data-testid="tweet"], [role="article"]';
+    const found = Array.from(document.querySelectorAll(sel)).filter(
+      (el) => !el.parentElement || !el.parentElement.closest(sel)
+    );
+    if (found.length) return found;
+    return Array.from(document.querySelectorAll("article")).filter(
+      (el) => !el.parentElement || !el.parentElement.closest("article")
+    );
+  }
+
+  function findTextEl(article) {
+    return (
+      article.querySelector('[data-testid="tweetText"]') ||
+      article.querySelector('[id$="-text"]') ||
+      article.querySelector('div[lang][dir="auto"]')
+    );
+  }
+
+  // X's action bar exposes counts as one aria-label on the group, e.g.
+  // "25 replies, 4 reposts, 279 likes, 4 bookmarks" (singular when 1).
+  function parseEngagementLabel(label) {
+    const counts = {};
+    const text = String(label || "");
+    const patterns = {
+      replies: /([\d,.]+[KMB]?)\s+repl(?:y|ies)\b/i,
+      reposts: /([\d,.]+[KMB]?)\s+reposts?\b/i,
+      likes: /([\d,.]+[KMB]?)\s+likes?\b/i,
+    };
+    for (const [key, re] of Object.entries(patterns)) {
+      const m = text.match(re);
+      if (m) counts[key] = m[1];
+    }
+    return counts;
+  }
+
   function extractArticle(article) {
-    const textEl = article.querySelector('[data-testid="tweetText"]');
+    const textEl = findTextEl(article);
     const rawText = textEl ? textEl.innerText.trim() : "";
     if (!rawText) return null;
     const replyContext = extractReplyContext(article);
     const text = replyContext ? `[${replyContext}]\n${rawText}` : rawText;
+    // The post's own <article>: the article itself on the old markup, the
+    // innermost one around its text on the new (which nests several).
+    const owner = textEl.closest("article") || article;
 
     let author = "", handle = "";
-    const userNameEl = article.querySelector('[data-testid="User-Name"]');
+    const userNameEl = article.querySelector('[data-testid="User-Name"]') || article.querySelector('[id$="-author"]');
     if (userNameEl) {
       const lines = userNameEl.innerText.split("\n").map((s) => s.trim()).filter(Boolean);
       author = lines[0] || "";
       handle = lines.find((l) => l.startsWith("@")) || "";
+      if (!handle) {
+        // Name and handle ran together on one line (innerText follows layout),
+        // so read them from their own elements instead.
+        const nameEl = userNameEl.querySelector('[dir="auto"]');
+        const handleEl = Array.from(userNameEl.querySelectorAll('[dir="ltr"]')).find((el) => (el.textContent || "").trim().startsWith("@"));
+        if (nameEl) author = (nameEl.textContent || "").trim() || author;
+        if (handleEl) handle = handleEl.textContent.trim();
+        if (!handle) {
+          const profileLink = userNameEl.querySelector('a[href^="/"]');
+          const slug = profileLink ? profileLink.getAttribute("href").split("/")[1] : "";
+          if (slug) handle = "@" + slug;
+        }
+      }
     }
 
     let url = "";
+    const timeLink = article.querySelector('a[id$="-time"][href*="/status/"]');
     const timeEl = article.querySelector("a[href*='/status/'] time");
-    if (timeEl && timeEl.parentElement && timeEl.parentElement.href) {
+    if (timeLink) {
+      url = timeLink.href;
+    } else if (timeEl && timeEl.parentElement && timeEl.parentElement.href) {
       url = timeEl.parentElement.href;
     } else {
       const linkEl = article.querySelector("a[href*='/status/']");
       if (linkEl) url = linkEl.href;
     }
 
-    const engagement = {};
-    article.querySelectorAll('button[data-testid="reply"], button[data-testid="retweet"], button[data-testid="like"]').forEach((btn) => {
-      const label = btn.getAttribute("aria-label") || "";
-      const num = (label.match(/[\d,.]+/) || ["0"])[0];
-      if (btn.dataset.testid === "reply") engagement.replies = num;
-      if (btn.dataset.testid === "retweet") engagement.reposts = num;
-      if (btn.dataset.testid === "like") engagement.likes = num;
-    });
+    let engagement = {};
+    const counts = article.querySelector('[role="group"][aria-label]');
+    if (counts) engagement = parseEngagementLabel(counts.getAttribute("aria-label"));
+    if (Object.keys(engagement).length === 0) {
+      article.querySelectorAll('button[data-testid="reply"], button[data-testid="retweet"], button[data-testid="like"]').forEach((btn) => {
+        const label = btn.getAttribute("aria-label") || "";
+        const num = (label.match(/[\d,.]+/) || ["0"])[0];
+        if (btn.dataset.testid === "reply") engagement.replies = num;
+        if (btn.dataset.testid === "retweet") engagement.reposts = num;
+        if (btn.dataset.testid === "like") engagement.likes = num;
+      });
+    }
 
-    const images = extractImages(article);
+    const images = extractImages(article, owner);
 
     return { author, handle, text: text.slice(0, 1000), url, engagement, images, _article: article };
   }
 
   function collectNewPosts() {
     if (!onMonitoringPage) return 0;
-    const articles = document.querySelectorAll('article[data-testid="tweet"]');
+    const articles = findTweetArticles();
     // Zero tweet articles found on a page we know should have them is the
     // signature of X renaming its internal markup — track it as a streak so
     // one transient empty moment (mid-render, mid-navigation) doesn't false-alarm.
@@ -650,7 +721,7 @@
     for (let step = 0; step < digestScrollMaxSteps; step++) {
       if (clickShowNewPostsButton()) await sleep(500); // let the freshly-injected posts render
       const before = collected.size;
-      document.querySelectorAll('article[data-testid="tweet"]').forEach((article) => {
+      findTweetArticles().forEach((article) => {
         if (isAd(article)) return;
         const p = extractArticle(article);
         if (!p || !p.url || collected.has(p.url)) return;
@@ -1010,7 +1081,7 @@
         jumpBtn.className = "rs-btn rs-btn-quiet";
         jumpBtn.textContent = "Find on page";
         jumpBtn.addEventListener("click", () => {
-          const el = document.querySelector(`article[data-reply-scout-id="${p.id}"]`);
+          const el = document.querySelector(`[data-reply-scout-id="${p.id}"]`);
           if (el) {
             el.scrollIntoView({ behavior: "smooth", block: "center" });
             el.classList.add("rs-flash");

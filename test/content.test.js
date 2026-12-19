@@ -40,3 +40,33 @@ for (const [input, expected, label] of cases) {
     assert.equal(isSafeXUrl(input), expected);
   });
 }
+
+// Same extraction trick as above: pull the real function out of content.js so
+// the test can't drift from it.
+const engagementMatch = source.match(/function parseEngagementLabel\(label\) \{[\s\S]*?\n  \}/);
+if (!engagementMatch) {
+  throw new Error("Could not find parseEngagementLabel in content.js — did it get renamed or removed?");
+}
+// eslint-disable-next-line no-eval
+const parseEngagementLabel = (0, eval)(`(${engagementMatch[0]})`);
+
+test("parseEngagementLabel: reads X's grouped aria-label", () => {
+  assert.deepEqual(parseEngagementLabel("25 replies, 4 reposts, 279 likes, 4 bookmarks"), {
+    replies: "25", reposts: "4", likes: "279",
+  });
+});
+
+test("parseEngagementLabel: singular forms and abbreviated/comma'd counts", () => {
+  assert.deepEqual(parseEngagementLabel("1 reply, 1 repost, 1 like, 0 bookmarks"), {
+    replies: "1", reposts: "1", likes: "1",
+  });
+  assert.deepEqual(parseEngagementLabel("1,234 replies, 12K reposts, 3.4K likes"), {
+    replies: "1,234", reposts: "12K", likes: "3.4K",
+  });
+});
+
+test("parseEngagementLabel: missing or unrelated labels give no counts", () => {
+  assert.deepEqual(parseEngagementLabel(""), {});
+  assert.deepEqual(parseEngagementLabel(undefined), {});
+  assert.deepEqual(parseEngagementLabel("Share"), {});
+});

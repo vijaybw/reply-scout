@@ -372,14 +372,14 @@
 .rs-btn-quiet:hover { background: var(--btn-quiet-bg-hover); color: var(--text); }
 
 /* Highlight when jumping to a post on the page */
-article.rs-flash {
+.rs-flash {
   outline: 2px solid #4b3ddb !important;
   outline-offset: -2px;
   transition: outline 0.3s ease;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  article.rs-flash { transition: none; }
+  .rs-flash { transition: none; }
 }
 
 /* v1.2 — auto-scan toggle and hit cards */
