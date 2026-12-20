@@ -35,6 +35,7 @@
   let onMonitoringPage = isMonitoringPage();
   let warnLayoutChange = true;   // surface a warning if X's markup seems to have changed
   let emptyScanStreak = 0;       // consecutive scans finding zero tweet articles at all
+  let lastScoreError = "";       // why the last scoring batch failed; cleared on the next success
   let digestInFlight = false;
 
   const BATCH_MAX = 10;          // posts per request (kind to local models)
@@ -538,15 +539,17 @@
     sendLongRunning("SCORE_POSTS", { posts: payload }).then((resp) => {
       inFlight = false;
       if (!resp || !resp.ok) {
+        lastScoreError = resp ? resp.error : "No response from background worker.";
         if (resp && resp.needsSettings) {
           setStatusWithAction(resp.error, "warn", "Open Settings", openSettings);
         } else {
-          setStatus(resp ? resp.error : "No response from background worker.", "warn");
+          setStatus(lastScoreError, "warn");
         }
         // Put the batch back so it isn't silently lost on a transient failure
         batch.forEach((p) => { const k = postKey(p); seen.delete(k); pending.set(k, p); });
         return;
       }
+      lastScoreError = "";
       scoredCount += batch.length;
       saveScoredKeys(batch.map((p) => postKey(p)));
       saveSessionStats();
@@ -980,6 +983,13 @@
         `No posts detected across ${emptyScanStreak} scans — X's layout may have changed. Everything still works as before; the selectors in content.js may just need updating.`,
         "warn"
       );
+      return;
+    }
+    // A failed batch goes back in the queue, and the next scan used to
+    // overwrite its error with "Watching…" — leaving a growing queue and no
+    // hint why nothing scores. Keep the reason on screen until one succeeds.
+    if (lastScoreError) {
+      setStatus(`${lastScoreError} (${pending.size} queued, retrying as new posts arrive)`, "warn");
       return;
     }
     const seenTotal = scoredCount + pending.size;
